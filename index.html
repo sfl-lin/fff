@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>教室防災排座大師 (Classroom Safety Pro)</title>
+  <link rel="stylesheet" href="style.css">
+  
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+const { useState, useEffect, useRef } = React;
+
+const App = () => {
+  const [bgImage, setBgImage] = useState(null);
+  const [rows, setRows] = useState(12);
+  const [cols, setCols] = useState(14);
+  const [grid, setGrid] = useState([]);
+  const [mode, setMode] = useState('none');
+  const [studentCount, setStudentCount] = useState(30);
+  const [showHeatmap, setShowHeatmap] = useState(true);
+  const [isOptimizing, setIsOptimizing] = useState(false);
+  const [safetyScore, setSafetyScore] = useState(100);
+  const [simStatus, setSimStatus] = useState('idle'); // idle, quake, evacuating, finished
+  const [timer, setTimer] = useState(0);
+  const [students, setStudents] = useState([]);
+  const [testHistory, setTestHistory] = useState([]);
+  const [alarmDuration, setAlarmDuration] = useState(15);
+  const [moveInterval, setMoveInterval] = useState(500);
+
+  // Initialize or resize grid
+  useEffect(() => {
+    setGrid(prev => {
+      const newGrid = [];
+      for (let r = 0; r < rows; r++) {
+        const rowData = [];
+        for (let c = 0; c < cols; c++) {
+          if (prev[r] && prev[r][c]) {
+             rowData.push(prev[r][c]);
+          } else {
+             rowData.push({ r, c, type: 'empty' });
+          }
+        }
+        newGrid.push(rowData);
+      }
+      return newGrid;
+    });
+  }, [rows, cols]);
+
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (event) => setBgImage(event.target.result);
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const handleCellClick = (r, c) => {
+    if (mode === 'none') return;
+    setGrid(prev => {
+      const ng = prev.map(row => row.map(cell => ({ ...cell })));
+      if (mode === 'remove') {
+        ng[r][c].type = 'empty';
+      } else if (mode === 'desk') {
+        ng[r][c].type = 'desk';
+        ng[r][c].imgId = Math.floor(Math.random() * 4) + 1;
+      } else {
+        ng[r][c].type = mode;
+      }
+      return ng;
+    });
+  };
+
+  // Calculate Risk Level for a specific cell
+  const getCellRisk = (r, c, currentGrid) => {
+    const cell = currentGrid[r][c];
+    if (cell.type === 'door' || cell.type === 'window' || cell.type === 'pillar' || cell.type === 'podium') return { level: 0 };
+
+    let isNearWindow = false;
+    let isNearPillar = false;
+    let distToDoor = Infinity;
+
+    for (let i = 0; i < currentGrid.length; i++) {
+      for (let j = 0; j < (currentGrid[i]?.length || 0); j++) {
+        const t = currentGrid[i][j].type;
+        const mDist = Math.abs(i - r) + Math.abs(j - c);
+        const cDist = Math.max(Math.abs(i - r), Math.abs(j - c));
+
+        if (t === 'door') distToDoor = Math.min(distToDoor, mDist);
+        if (t === 'window' && cDist <= 1) isNearWindow = true;
+        if (t === 'pillar' && cDist <= 1) isNearPillar = true;
+      }
+    }
+
+    if (cell.type === 'desk') {
+      if (distToDoor <= 2) return { level: 2, reason: '阻擋逃生門' }; // Danger
+      if (isNearWindow) return { level: 2, reason: '玻璃碎裂風險' }; // Danger
+      if (isNearPillar) return { level: 2, reason: '大型家具傾倒風險' }; // Danger
+      return { level: 0 }; // Safe desk
+    } else {
+      if (isNearWindow || isNearPillar) return { level: 1, reason: '潛在危險區' }; // Warning (empty but dangerous)
+      return { level: 0 }; // Safe empty space
+    }
+  };
+
+  // Update Safety Score based on current grid
+  useEffect(() => {
+    if (grid.length === 0) return;
+    let score = 100;
+    let deskCount = 0;
+    let dangerDesks = 0;
+
+    for (let r = 0; r < grid.length; r++) {
+      for (let c = 0; c < (grid[r]?.length || 0); c++) {
+        if (grid[r][c].type === 'desk') {
+          deskCount++;
+          const risk = getCellRisk(r, c, grid);
+          if (risk.level === 2) dangerDesks++;
+        }
+      }
+    }
+    
+    if (deskCount > 0) {
+      score -= (dangerDesks / deskCount) * 100;
+    }
+    setSafetyScore(Math.max(0, Math.round(score)));
+  }, [grid]);
+
+  const optimizeLayout = () => {
+    setIsOptimizing(true);
+    setTimeout(() => {
+      setGrid(prev => {
+        const ng = prev.map(row => row.map(cell => (cell.type === 'desk' ? { ...cell, type: 'empty' } : { ...cell })));
+        
+        let placed = 0;
+        const groupWidth = 3;
+        const groupHeight = 2;
+        const groupSize = groupWidth * groupHeight;
+
+        const gridRows = ng.length;
+        const gridCols = ng[0]?.length || 0;
+
+        // Find safe zones
+        const isSafe = (r, c, w, h) => {
+          if (r + h > gridRows || c + w > gridCols) return false;
+          for (let i = r; i < r + h; i++) {
+            for (let j = c; j < c + w; j++) {
+               if (ng[i][j].type !== 'empty') return false;
+               const risk = getCellRisk(i, j, ng);
+               // If placing a desk here would make it level 2 (Danger), don't place it
+               // We test it temporarily
+               ng[i][j].type = 'desk';
+               const newRisk = getCellRisk(i, j, ng);
+               ng[i][j].type = 'empty';
+               if (newRisk.level === 2) return false;
+            }
+          }
+          return true;
+        };
+
+        // Try aisle = 2 first, then aisle = 1
+        let bestPlacements = [];
+        for (let aisle = 2; aisle >= 1; aisle--) {
+           bestPlacements = [];
+           for (let r = 1; r <= gridRows - groupHeight; r += groupHeight + aisle) {
+             for (let c = 1; c <= gridCols - groupWidth; c += groupWidth + aisle) {
+                if (isSafe(r, c, groupWidth, groupHeight)) {
+                   bestPlacements.push({ r, c });
+                }
+             }
+           }
+           if (bestPlacements.length * groupSize >= studentCount) break;
+        }
+
+        // Sort bestPlacements by distance to nearest door to minimize evacuation time
+        const getDistToNearestDoor = (r, c) => {
+           let minDist = Infinity;
+           for (let i = 0; i < gridRows; i++) {
+             for (let j = 0; j < gridCols; j++) {
+               if (ng[i][j].type === 'door') {
+                 minDist = Math.min(minDist, Math.abs(i - r) + Math.abs(j - c));
+               }
+             }
+           }
+           return minDist;
+        };
+
+        bestPlacements.sort((a, b) => getDistToNearestDoor(a.r + groupHeight/2, a.c + groupWidth/2) - getDistToNearestDoor(b.r + groupHeight/2, b.c + groupWidth/2));
+
+        // Place groups
+        for (const pos of bestPlacements) {
+           if (placed >= studentCount) break;
+           let studentsInThisGroup = Math.min(groupSize, studentCount - placed);
+           
+           for (let i = 0; i < groupHeight; i++) {
+             for (let j = 0; j < groupWidth; j++) {
+                if (studentsInThisGroup > 0) {
+                   ng[pos.r + i][pos.c + j].type = 'desk';
+                   ng[pos.r + i][pos.c + j].imgId = Math.floor(Math.random() * 4) + 1;
+                   placed++;
+                   studentsInThisGroup--;
+                }
+             }
+           }
+        }
+
+        // If leftovers (e.g., room too small), place in remaining safest spots closer to doors
+        if (placed < studentCount) {
+          let emptySpots = [];
+          for (let r = 0; r < gridRows; r++) {
+            for (let c = 0; c < gridCols; c++) {
+               if (ng[r][c].type === 'empty') emptySpots.push({ r, c });
+            }
+          }
+          emptySpots.sort((a, b) => getDistToNearestDoor(a.r, a.c) - getDistToNearestDoor(b.r, b.c));
+
+          for (const spot of emptySpots) {
+             if (placed >= studentCount) break;
+             ng[spot.r][spot.c].type = 'desk';
+             ng[spot.r][spot.c].imgId = Math.floor(Math.random() * 4) + 1;
+             const risk = getCellRisk(spot.r, spot.c, ng);
+             if (risk.level === 2) {
+               ng[spot.r][spot.c].type = 'empty'; // Revert if dangerous
+             } else {
+               placed++;
+             }
+          }
+        }
+
+        setIsOptimizing(false);
+        return ng;
+      });
+    }, 600);
+  };
+
+  const handlePrint = () => {
+    window.print();
+  };
+
+  const clearGrid = () => {
+    if (window.confirm("確定要清空所有配置嗎？")) {
+      setGrid(prev => prev.map(row => row.map(cell => ({ ...cell, type: 'empty' }))));
+      setSimStatus('idle');
+      setStudents([]);
+      setTimer(0);
+    }
+  };
+
+  const playAlarm = () => {
+    const audio = new Audio('alarm.mp3');
+    let timerId;
+    audio.play().then(() => {
+       const finishAlarm = () => {
+           audio.pause();
+           clearTimeout(timerId);
+           setSimStatus(prev => prev === 'quake' ? 'evacuating' : prev);
+       };
+       audio.onended = finishAlarm;
+       timerId = setTimeout(finishAlarm, alarmDuration * 1000);
+    }).catch(err => {
+       console.warn("無法播放 alarm.mp3，請確認檔案是否存在，或使用者是否有與網頁互動。", err);
+       alert("請在資料夾中放入 alarm.mp3 以播放真實地震警報聲！");
+       setTimeout(() => {
+           setSimStatus(prev => prev === 'quake' ? 'evacuating' : prev);
+       }, 3500);
+    });
+  };
+
+  const startSimulation = () => {
+    if (simStatus !== 'idle' && simStatus !== 'finished') return;
+    
+    const initialStudents = [];
+    grid.forEach((row, r) => {
+       row.forEach((cell, c) => {
+          if (cell.type === 'desk') {
+             initialStudents.push({ id: `s_${r}_${c}`, r, c, imgId: cell.imgId || 1, path: [{r, c}] });
+          }
+       });
+    });
+    
+    if (initialStudents.length === 0) {
+       alert("請先放置座位！");
+       return;
+    }
+    
+    setStudents(initialStudents);
+    setSimStatus('quake');
+    setTimer(0);
+    playAlarm();
+  };
+
+  useEffect(() => {
+    if (simStatus !== 'evacuating') return;
+    
+    const gradient = Array(rows).fill(0).map(() => Array(cols).fill(Infinity));
+    const queue = [];
+    grid.forEach((row, r) => {
+       row.forEach((cell, c) => {
+          if (cell.type === 'door') {
+             gradient[r][c] = 0;
+             queue.push({r, c});
+          }
+       });
+    });
+    
+    const dirs = [[-1,0], [1,0], [0,-1], [0,1], [-1,-1], [-1,1], [1,-1], [1,1]];
+    while(queue.length > 0) {
+       const curr = queue.shift();
+       for (const d of dirs) {
+          const nr = curr.r + d[0], nc = curr.c + d[1];
+          if (nr>=0 && nr<rows && nc>=0 && nc<cols) {
+             const t = grid[nr][nc].type;
+             if (t === 'empty' || t === 'desk' || t === 'door') {
+                const newDist = gradient[curr.r][curr.c] + (d[0]===0 || d[1]===0 ? 1 : 1.4);
+                if (newDist < gradient[nr][nc]) {
+                   gradient[nr][nc] = newDist;
+                   queue.push({r: nr, c: nc});
+                }
+             }
+          }
+       }
+    }
+
+    const interval = setInterval(() => {
+       setStudents(prev => {
+          const nextStudents = [];
+          const occupied = new Set();
+          
+          prev.forEach(s => {
+             if (s.escaped) {
+                nextStudents.push(s);
+                return;
+             }
+             
+             let best = { r: s.r, c: s.c };
+             let minG = gradient[s.r][s.c];
+             
+             for (const d of dirs) {
+                const nr = s.r + d[0], nc = s.c + d[1];
+                if (nr>=0 && nr<rows && nc>=0 && nc<cols) {
+                   const g = gradient[nr][nc];
+                   if (g < minG && !occupied.has(`${nr},${nc}`)) {
+                      minG = g;
+                      best = { r: nr, c: nc };
+                   }
+                }
+             }
+             
+             if (grid[best.r] && grid[best.r][best.c]) {
+                const newPath = s.path ? [...s.path, best] : [{r: s.r, c: s.c}, best];
+                if (grid[best.r][best.c].type === 'door') {
+                   nextStudents.push({ ...s, r: best.r, c: best.c, path: newPath, escaped: true });
+                } else {
+                   nextStudents.push({ ...s, r: best.r, c: best.c, path: newPath });
+                   occupied.add(`${best.r},${best.c}`);
+                }
+             }
+          });
+          
+          if (nextStudents.every(s => s.escaped)) {
+             setSimStatus('finished');
+          }
+          return nextStudents;
+       });
+       setTimer(t => t + 1);
+    }, moveInterval);
+    
+    return () => clearInterval(interval);
+  }, [simStatus, grid, rows, cols, moveInterval]);
+
+  useEffect(() => {
+    if (simStatus === 'finished') {
+      setTestHistory(prev => {
+        const calculatedTime = (timer * (moveInterval / 1000)).toFixed(1);
+        if (prev.length > 0 && prev[prev.length - 1].time === calculatedTime) return prev;
+        return [...prev, {
+          id: prev.length + 1,
+          students: students.length,
+          score: safetyScore,
+          time: calculatedTime
+        }];
+      });
+    }
+  }, [simStatus]);
+
+  return (
+    <div className="optimizer-container">
+      <div className="sidebar no-print">
+        <div className="app-header">
+           <div className="logo-icon">🛡️</div>
+           <h1>教室防災排座大師</h1>
+        </div>
+        <p className="subtitle">Classroom Safety Pro - 實用型安全評估系統</p>
+        
+        <div className="panel-box">
+          <h3>1. 匯入現場圖與空間設定</h3>
+          <div className="upload-btn-wrapper">
+             <button className="btn">📁 匯入教室全景相片 / 平面圖</button>
+             <input type="file" accept="image/*" onChange={handleImageUpload} />
+          </div>
+          <div className="sliders-inline" style={{marginTop: '12px'}}>
+            <div className="slider-group">
+              <label>網格行數: {rows}</label>
+              <input type="range" min="8" max="25" value={rows} onChange={e => setRows(Number(e.target.value))} />
+            </div>
+            <div className="slider-group">
+              <label>網格列數: {cols}</label>
+              <input type="range" min="8" max="25" value={cols} onChange={e => setCols(Number(e.target.value))} />
+            </div>
+          </div>
+        </div>
+
+        <div className="panel-box">
+          <h3>2. 建立空間模型 (手動標記)</h3>
+          <div className="tools">
+            <button className={mode === 'door' ? 'active' : ''} onClick={() => setMode('door')}>🚪 大門</button>
+            <button className={mode === 'window' ? 'active window' : 'window'} onClick={() => setMode('window')}>🪟 窗戶</button>
+            <button className={mode === 'podium' ? 'active' : ''} onClick={() => setMode('podium')}>🧑‍🏫 講台</button>
+            <button className={mode === 'pillar' ? 'active' : ''} onClick={() => setMode('pillar')}>🧱 鐵櫃/柱子</button>
+            <button className={mode === 'desk' ? 'active' : ''} onClick={() => setMode('desk')}>🪑 課桌椅</button>
+            <button className={mode === 'remove' ? 'active' : ''} onClick={() => setMode('remove')}>✖️ 橡皮擦</button>
+          </div>
+        </div>
+
+        <div className="panel-box">
+          <h3>⚙️ 3. 模擬環境參數設定</h3>
+          <div className="sliders-inline">
+            <div className="slider-group">
+              <label>警報避難時間: {alarmDuration} 秒</label>
+              <input type="range" min="5" max="30" step="1" value={alarmDuration} onChange={e => setAlarmDuration(Number(e.target.value))} />
+            </div>
+            <div className="slider-group">
+              <label>疏散步速: {(moveInterval/1000).toFixed(1)} 秒/步</label>
+              <input type="range" min="100" max="1500" step="100" value={moveInterval} onChange={e => setMoveInterval(Number(e.target.value))} />
+            </div>
+          </div>
+          <div style={{fontSize: '0.75rem', color: 'var(--text-muted)', margin: '8px 0 0 4px', lineHeight: '1.4'}}>
+             * 調整參數即可比較不同年齡層或應變能力下的逃生時間差異。
+          </div>
+        </div>
+
+        <div className="panel-box analysis-panel">
+          <h3>4. 智慧安全檢測與優化</h3>
+          <div className="toggle-wrapper">
+            <label className="switch">
+              <input type="checkbox" checked={showHeatmap} onChange={() => setShowHeatmap(!showHeatmap)} />
+              <span className="slider round"></span>
+            </label>
+            <span style={{ fontSize: '0.9rem' }}>開啟危險熱區雷達 (Risk Heatmap)</span>
+          </div>
+          
+          <div className="score-display">
+             <div className="score-circle">
+                <svg viewBox="0 0 36 36" className={`circular-chart ${safetyScore > 80 ? 'green' : safetyScore > 50 ? 'orange' : 'red'}`}>
+                  <path className="circle-bg" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+                  <path className="circle" strokeDasharray={`${safetyScore}, 100`} d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" />
+                  <text x="18" y="20.35" className="percentage">{safetyScore}</text>
+                </svg>
+             </div>
+             <div className="score-text">
+                <div className="score-label">安全防護指數</div>
+                <div className="score-desc">
+                  {safetyScore === 100 ? '極佳：所有座位皆在安全範圍' : 
+                   safetyScore > 80 ? '良好：少數座位位於高風險區' : '危險：強烈建議重新配置座位'}
+                </div>
+             </div>
+          </div>
+
+          <div className="action-buttons">
+            <div style={{display: 'flex', gap: '8px', marginBottom: '8px'}}>
+              <input type="number" value={studentCount} min="1" max="50" onChange={e => setStudentCount(Number(e.target.value))} style={{width: '70px'}}/>
+              <span style={{lineHeight: '36px', fontSize: '0.9rem'}}>人</span>
+            </div>
+            <button className="optimize-btn" onClick={optimizeLayout} disabled={isOptimizing || simStatus === 'quake' || simStatus === 'evacuating'}>
+              {isOptimizing ? '🪄 AI 優化計算中...' : '🪄 一鍵自動安全優化'}
+            </button>
+            <button className="clear-all-btn" onClick={clearGrid} disabled={simStatus === 'quake' || simStatus === 'evacuating'}>🗑️ 清空所有配置</button>
+            <button className="export-btn" onClick={handlePrint} disabled={simStatus === 'quake' || simStatus === 'evacuating'}>🖨️ 匯出列印疏散動線圖</button>
+            <button className="sim-btn" onClick={startSimulation} disabled={simStatus === 'quake' || simStatus === 'evacuating'}>
+              {simStatus === 'finished' ? '🔄 重新開始演練' : '🚨 啟動防災演練 (模擬)'}
+            </button>
+          </div>
+        </div>
+
+        <div className="panel-box chart-panel">
+          <h3>📊 歷次測驗分析</h3>
+          {testHistory.length === 0 ? (
+            <p style={{fontSize:'0.85rem', color:'var(--text-muted)'}}>尚無測驗資料，請先執行一次防災演練。</p>
+          ) : (
+            <div>
+              <table style={{width:'100%', fontSize:'0.85rem', textAlign:'center', borderCollapse:'collapse', marginTop:'8px'}}>
+                <thead>
+                  <tr style={{borderBottom:'1px solid var(--border-light)', color:'var(--accent-cyan)'}}>
+                    <th style={{padding:'4px'}}>次數</th>
+                    <th>人數</th>
+                    <th>安全指數</th>
+                    <th>時間(秒)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {testHistory.map(record => (
+                    <tr key={record.id} style={{borderBottom:'1px solid rgba(255,255,255,0.05)'}}>
+                      <td style={{padding:'4px'}}>#{record.id}</td>
+                      <td>{record.students}</td>
+                      <td>{record.score}</td>
+                      <td style={{fontWeight:'bold', color:'var(--accent-orange)'}}>{record.time}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div style={{display:'flex', alignItems:'flex-end', height:'100px', gap:'8px', marginTop:'15px', paddingTop:'10px', borderTop:'1px dashed var(--border-light)'}}>
+                 {testHistory.map(record => {
+                    const maxTime = Math.max(...testHistory.map(r => parseFloat(r.time)), 10);
+                    const heightPct = Math.min((parseFloat(record.time) / maxTime) * 100, 100);
+                    return (
+                      <div key={`bar-${record.id}`} className="bar-wrapper" style={{flex: 1, display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'flex-end', height:'100%', cursor: 'pointer'}}>
+                         <div style={{fontSize:'0.7rem', color:'var(--text-muted)', marginBottom:'4px', fontFamily:'Outfit'}}>{record.time}s</div>
+                         <div className="bar" style={{width:'100%', maxWidth:'24px', height:`${heightPct}%`, background:'var(--accent-blue)', borderRadius:'4px 4px 0 0', transition:'all 0.3s ease'}}></div>
+                         <div style={{fontSize:'0.7rem', marginTop:'4px', color:'var(--text-muted)', fontFamily:'Outfit'}}>#{record.id}</div>
+                      </div>
+                    );
+                 })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className={`canvas-area ${simStatus === 'quake' ? 'shake' : ''}`}>
+        <h2 className="print-title">教室安全配置與疏散動線圖</h2>
+        {simStatus !== 'idle' && (
+           <div className={`timer-box ${simStatus === 'finished' ? 'finished' : ''}`}>
+              ⏱️ {(timer / 2).toFixed(1)} 秒 {simStatus === 'finished' && <span style={{fontSize: '1rem', marginLeft: '10px'}}>疏散完成！</span>}
+           </div>
+        )}
+        <div className="canvas-bg" style={{ backgroundImage: bgImage ? `url(${bgImage})` : 'none' }}>
+           {!bgImage && <div className="placeholder no-print">請上傳教室相片</div>}
+           <div className="grid-overlay" style={{ gridTemplateColumns: `repeat(${cols}, 1fr)`, gridTemplateRows: `repeat(${rows}, 1fr)` }}>
+              {grid.flat().map((cell, idx) => {
+                 let heatClass = '';
+                 let tooltip = '';
+                 if (showHeatmap && grid.length > 0) {
+                    const risk = getCellRisk(cell.r, cell.c, grid);
+                    if (risk.level === 2) { heatClass = 'heat-danger'; tooltip = risk.reason; }
+                    else if (risk.level === 1) heatClass = 'heat-warning';
+                    else if (risk.level === 0 && cell.type === 'empty') heatClass = 'heat-safe';
+                 }
+
+                 return (
+                 <div 
+                   key={idx} 
+                   className={`grid-cell ${cell.type} ${heatClass} ${mode !== 'none' ? 'editable' : ''}`}
+                   onClick={() => handleCellClick(cell.r, cell.c)}
+                   title={tooltip}
+                 >
+                   {cell.type === 'door' && <div className="elem-door">🚪出入口</div>}
+                   {cell.type === 'window' && <div className="elem-window">🪟</div>}
+                   {cell.type === 'podium' && <div className="elem-podium">🧑‍🏫 講台</div>}
+                   {cell.type === 'pillar' && <div className="elem-pillar">🧱 障礙</div>}
+                   {cell.type === 'desk' && (
+                      <div className="desk-item" style={{background: '#d29922', width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.2rem'}}>
+                        🪑
+                      </div>
+                   )}
+                   {heatClass === 'heat-danger' && cell.type === 'desk' && <div className="danger-icon" style={{zIndex: 20}}>⚠️</div>}
+                 </div>
+                 );
+              })}
+              
+              {/* Evacuation Paths */}
+              <svg viewBox={`0 0 ${cols} ${rows}`} preserveAspectRatio="none" style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', pointerEvents: 'none', zIndex: 5 }}>
+                 {students.map(s => {
+                   if (!s.path || s.path.length < 2) return null;
+                   const points = s.path.map(p => `${p.c + 0.5},${p.r + 0.5}`).join(' ');
+                   return (
+                     <polyline key={`path_${s.id}`} points={points} fill="none" stroke="var(--accent-red)" strokeWidth="0.12" strokeDasharray="0.2,0.2" style={{filter: 'drop-shadow(0 0 2px var(--accent-red))'}} />
+                   );
+                 })}
+               </svg>
+              
+              {/* Dynamic Students */}
+              {(simStatus === 'idle' ? grid.flat().filter(c => c.type === 'desk').map(c => ({ id: `s_${c.r}_${c.c}`, r: c.r, c: c.c, imgId: c.imgId || 1 })) : students).map(s => {
+                 const id = s.imgId || 1;
+                 let action = 'idle';
+                 if (simStatus === 'quake') action = 'duck';
+                 else if (simStatus === 'evacuating') action = 'run';
+                 else if (simStatus === 'finished') action = 'done';
+                 let imgSrc = `student_${id}_${action}.png`;
+
+                 return (
+                 <div key={s.id} className="student-entity" style={{
+                    position: 'absolute',
+                    width: `${100/cols}%`,
+                    height: `${100/rows}%`,
+                    left: `${(s.c / cols) * 100}%`,
+                    top: `${(s.r / rows) * 100}%`,
+                    display: 'flex', alignItems: 'center', justifyContent: 'center'
+                 }}>
+                    <img src={imgSrc} alt="student" style={{width: '90%', height: '90%', objectFit: 'contain'}} />
+                 </div>
+                 );
+              })}
+           </div>
+        </div>
+        <div className="print-footer">
+           <p>✔️ 已套用防震小組排列模式　✔️ 大門淨空半徑 2 格　✔️ 走道維持安全寬度</p>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<App />);
+  </script>
+</body>
+</html>
